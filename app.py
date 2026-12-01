@@ -20,9 +20,19 @@ def ml_anomaly_score(abs_drop: float, tick_delta: float, volume_factor: float) -
     prob = 1.0 / (1.0 + np.exp(-logit))
     return float(np.clip(prob * 100.0, 0.1, 99.9))
 
-def record_history(item_key: str, odd_val: float, prob_pct: float):
+def record_history(item_key: str, odd_val: float, prob_pct: float, open_prob_pct: float = None):
     now_str = datetime.now().strftime("%H:%M:%S")
-    hist = st.session_state.price_history.setdefault(item_key, [])
+    if item_key not in st.session_state.price_history:
+        st.session_state.price_history[item_key] = []
+        if open_prob_pct is not None and 1.0 < open_prob_pct < 99.0:
+            open_odd = 100.0 / open_prob_pct
+            st.session_state.price_history[item_key].append({
+                "Ώρα": "24h Open",
+                "Απόδοση": round(open_odd, 3),
+                "Πιθανότητα (%)": round(open_prob_pct, 2),
+            })
+
+    hist = st.session_state.price_history[item_key]
     if not hist or hist[-1]["Ώρα"] != now_str:
         hist.append({
             "Ώρα": now_str,
@@ -75,14 +85,13 @@ def fetch_espn_data():
                 r = requests.get(url, params={"dates": d}, headers=headers, timeout=8)
                 if r.ok:
                     for ev in r.json().get("events", []):
-                        if ev.get("id") not in seen_ids:
+                        if isinstance(ev, dict) and ev.get("id") not in seen_ids:
                             seen_ids.add(ev.get("id"))
                             ev["_league"] = league
                             all_events.append(ev)
             except Exception:
                 continue
     return all_events
-
 col1, col2, col3 = st.columns([3, 1.3, 1])
 with col1:
     source = st.selectbox(
@@ -111,12 +120,12 @@ def live_scanner_dashboard():
         try:
             events = fetch_polymarket_data("Αθλητικές" in source)
             for ev in events:
-                markets = ev.get("markets", [])
-                if not markets:
+                markets = ev.get("markets") or []
+                if not markets or not isinstance(markets[0], dict):
                     continue
                 m = markets[0]
-                outcomes = json.loads(m.get("outcomes", "[]"))
-                prices = [float(p) for p in json.loads(m.get("outcomePrices", "[]"))]
+                outcomes = json.loads(m.get("outcomes") or "[]")
+                prices = [float(p) for p in json.loads(m.get("outcomePrices") or "[]")]
                 if not outcomes or not prices:
                     continue
 
@@ -127,13 +136,15 @@ def live_scanner_dashboard():
                 dec_odd = 1.0 / prob
                 prob_pct = prob * 100.0
                 day_change = float(m.get("oneDayPriceChange") or 0) * 100.0
+                open_prob_pct = prob_pct - day_change
+
                 m_id = str(m.get("id"))
                 prev_prob = st.session_state.prev_prices.get(m_id, prob)
                 tick_diff = (prob - prev_prob) * 100.0
                 st.session_state.prev_prices[m_id] = prob
 
                 title = ev.get("title", "")
-                record_history(title, dec_odd, prob_pct)
+                record_history(title, dec_odd, prob_pct, open_prob_pct)
 
                 vol24 = float(ev.get("volume24hr") or 0)
                 vol_factor = min(3.0, np.log10(vol24 + 1.0) / 2.0)
@@ -153,12 +164,19 @@ def live_scanner_dashboard():
     else:
         events = fetch_espn_data()
         for ev in events:
-            comp = (ev.get("competitions") or [{}])[0]
-            odds_obj = (comp.get("odds") or [{}])[0]
+            comps = ev.get("competitions") or []
+            comp = comps[0] if (comps and isinstance(comps[0], dict)) else {}
+            odds_list = comp.get("odds") or []
+            odds_obj = odds_list[0] if (odds_list and isinstance(odds_list[0], dict)) else {}
+
             dec_odd = 1.95
-            details = odds_obj.get("details") or ev.get("status", {}).get("type", {}).get("shortDetail", "Προσεχής")
-            ml = odds_obj.get("homeTeamOdds", {}).get("moneyLine")
-            if ml:
+            status_obj = ev.get("status") if isinstance(ev.get("status"), dict) else {}
+            type_obj = status_obj.get("type") if isinstance(status_obj.get("type"), dict) else {}
+            details = odds_obj.get("details") or type_obj.get("shortDetail", "Προσεχής")
+
+            home_odds = odds_obj.get("homeTeamOdds") if isinstance(odds_obj.get("homeTeamOdds"), dict) else {}
+            ml = home_odds.get("moneyLine")
+            if ml is not None:
                 ml_val = float(ml)
                 dec_odd = (ml_val / 100.0) + 1.0 if ml_val > 0 else (100.0 / abs(ml_val)) + 1.0
 
@@ -205,15 +223,21 @@ def live_scanner_dashboard():
 
         st.subheader(f"📈 Ιστορικό & Μεταβολή Απόδοσης: {selected_title}")
         hist_data = st.session_state.price_history.get(selected_title, [])
-        if len(hist_data) >= 1:
+        if hist_data:
             hist_df = pd.DataFrame(hist_data).set_index("Ώρα")
             c1, c2 = st.columns(2)
             with c1:
                 st.markdown("**Πορεία Fair Απόδοσης**")
-                st.line_chart(hist_df[["Απόδοση"]], height=230)
+                if len(hist_df) >= 2:
+                    st.line_chart(hist_df[["Απόδοση"]], height=230)
+                else:
+                    st.bar_chart(hist_df[["Απόδοση"]], height=230)
             with c2:
                 st.markdown("**Πορεία Πιθανότητας (%)**")
-                st.line_chart(hist_df[["Πιθανότητα (%)"]], height=230)
+                if len(hist_df) >= 2:
+                    st.line_chart(hist_df[["Πιθανότητα (%)"]], height=230)
+                else:
+                    st.bar_chart(hist_df[["Πιθανότητα (%)"]], height=230)
     else:
         st.info("Δεν βρέθηκαν ενεργές αγορές αυτή τη στιγμή.")
 
