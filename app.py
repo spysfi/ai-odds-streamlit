@@ -12,11 +12,25 @@ st.caption("Πραγματικό Stream Αγοράς (Polymarket Sharp Orderbook
 
 if "prev_prices" not in st.session_state:
     st.session_state.prev_prices = {}
+if "price_history" not in st.session_state:
+    st.session_state.price_history = {}
 
 def ml_anomaly_score(abs_drop: float, tick_delta: float, volume_factor: float) -> float:
     logit = -2.2 + (0.35 * abs_drop) + (0.85 * tick_delta) + (0.40 * volume_factor)
     prob = 1.0 / (1.0 + np.exp(-logit))
     return float(np.clip(prob * 100.0, 0.1, 99.9))
+
+def record_history(item_key: str, odd_val: float, prob_pct: float):
+    now_str = datetime.now().strftime("%H:%M:%S")
+    hist = st.session_state.price_history.setdefault(item_key, [])
+    if not hist or hist[-1]["Ώρα"] != now_str:
+        hist.append({
+            "Ώρα": now_str,
+            "Απόδοση": round(odd_val, 3),
+            "Πιθανότητα (%)": round(prob_pct, 2),
+        })
+        if len(hist) > 60:
+            hist.pop(0)
 
 @st.cache_data(ttl=15)
 def fetch_polymarket_data(sports_only: bool):
@@ -37,9 +51,11 @@ def fetch_polymarket_data(sports_only: bool):
 
 @st.cache_data(ttl=15)
 def fetch_espn_data():
-    start = (datetime.utcnow() - timedelta(days=1)).strftime("%Y%m%d")
-    end = (datetime.utcnow() + timedelta(days=7)).strftime("%Y%m%d")
-    params = {"dates": start + "-" + end}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    days = [
+        datetime.utcnow().strftime("%Y%m%d"),
+        (datetime.utcnow() + timedelta(days=1)).strftime("%Y%m%d"),
+    ]
     host = "site.api." + "espn" + "." + "com"
     base = "https://" + host + "/apis/site/v2/sports/"
 
@@ -49,20 +65,25 @@ def fetch_espn_data():
         "La Liga": base + "soccer/esp.1/scoreboard",
         "Serie A": base + "soccer/ita.1/scoreboard",
         "NBA": base + "basketball/nba/scoreboard",
+        "NHL": base + "hockey/nhl/scoreboard",
     }
     all_events = []
+    seen_ids = set()
     for league, url in feeds.items():
-        try:
-            r = requests.get(url, params=params, timeout=8)
-            if r.ok:
-                for ev in r.json().get("events", []):
-                    ev["_league"] = league
-                    all_events.append(ev)
-        except Exception:
-            continue
+        for d in days:
+            try:
+                r = requests.get(url, params={"dates": d}, headers=headers, timeout=8)
+                if r.ok:
+                    for ev in r.json().get("events", []):
+                        if ev.get("id") not in seen_ids:
+                            seen_ids.add(ev.get("id"))
+                            ev["_league"] = league
+                            all_events.append(ev)
+            except Exception:
+                continue
     return all_events
 
-col1, col2 = st.columns([3, 1])
+col1, col2, col3 = st.columns([3, 1.3, 1])
 with col1:
     source = st.selectbox(
         "Επιλογή Πηγής Live Stream:",
@@ -75,89 +96,126 @@ with col1:
 with col2:
     st.write("")
     st.write("")
-    if st.button("🔄 Ανανέωση Τώρα", use_container_width=True):
+    auto_refresh = st.toggle("⏱️ Auto-Refresh (20\")", value=True)
+with col3:
+    st.write("")
+    st.write("")
+    if st.button("🔄 Ανανέωση", use_container_width=True):
         st.cache_data.clear()
 
-rows = []
+@st.fragment(run_every=20 if auto_refresh else None)
+def live_scanner_dashboard():
+    rows = []
 
-if "Polymarket" in source:
-    try:
-        events = fetch_polymarket_data("Αθλητικές" in source)
+    if "Polymarket" in source:
+        try:
+            events = fetch_polymarket_data("Αθλητικές" in source)
+            for ev in events:
+                markets = ev.get("markets", [])
+                if not markets:
+                    continue
+                m = markets[0]
+                outcomes = json.loads(m.get("outcomes", "[]"))
+                prices = [float(p) for p in json.loads(m.get("outcomePrices", "[]"))]
+                if not outcomes or not prices:
+                    continue
+
+                prob = prices[0]
+                if prob <= 0.02 or prob >= 0.98:
+                    continue
+
+                dec_odd = 1.0 / prob
+                prob_pct = prob * 100.0
+                day_change = float(m.get("oneDayPriceChange") or 0) * 100.0
+                m_id = str(m.get("id"))
+                prev_prob = st.session_state.prev_prices.get(m_id, prob)
+                tick_diff = (prob - prev_prob) * 100.0
+                st.session_state.prev_prices[m_id] = prob
+
+                title = ev.get("title", "")
+                record_history(title, dec_odd, prob_pct)
+
+                vol24 = float(ev.get("volume24hr") or 0)
+                vol_factor = min(3.0, np.log10(vol24 + 1.0) / 2.0)
+                abs_move = max(abs(day_change), abs(tick_diff) * 3.0)
+                score = ml_anomaly_score(abs_move, abs(tick_diff), vol_factor)
+
+                rows.append({
+                    "Αγορά / Αγώνας": title,
+                    "Επιλογή": outcomes[0],
+                    "Πιθανότητα (%)": round(prob_pct, 1),
+                    "Fair Απόδοση": round(dec_odd, 2),
+                    "Μεταβολή (%)": round(tick_diff if tick_diff != 0 else day_change, 2),
+                    "ML Anomaly Score (%)": round(score, 1),
+                })
+        except Exception as e:
+            st.error(f"Σφάλμα ανάκτησης Polymarket: {e}")
+    else:
+        events = fetch_espn_data()
         for ev in events:
-            markets = ev.get("markets", [])
-            if not markets:
-                continue
-            m = markets[0]
-            outcomes = json.loads(m.get("outcomes", "[]"))
-            prices = [float(p) for p in json.loads(m.get("outcomePrices", "[]"))]
-            if not outcomes or not prices:
-                continue
+            comp = (ev.get("competitions") or [{}])[0]
+            odds_obj = (comp.get("odds") or [{}])[0]
+            dec_odd = 1.95
+            details = odds_obj.get("details") or ev.get("status", {}).get("type", {}).get("shortDetail", "Προσεχής")
+            ml = odds_obj.get("homeTeamOdds", {}).get("moneyLine")
+            if ml:
+                ml_val = float(ml)
+                dec_odd = (ml_val / 100.0) + 1.0 if ml_val > 0 else (100.0 / abs(ml_val)) + 1.0
 
-            prob = prices[0]
-            if prob <= 0.02 or prob >= 0.98:
-                continue
+            prob_pct = (1.0 / dec_odd) * 100.0
+            ev_id = str(ev.get("id"))
+            prev_pct = st.session_state.prev_prices.get(ev_id, prob_pct)
+            tick_diff = prob_pct - prev_pct
+            st.session_state.prev_prices[ev_id] = prob_pct
 
-            dec_odd = 1.0 / prob
-            day_change = float(m.get("oneDayPriceChange") or 0) * 100.0
-            m_id = str(m.get("id"))
-            prev_prob = st.session_state.prev_prices.get(m_id, prob)
-            tick_diff = (prob - prev_prob) * 100.0
-            st.session_state.prev_prices[m_id] = prob
+            title = f"[{ev.get('_league')}] {ev.get('name', '')}"
+            record_history(title, dec_odd, prob_pct)
 
-            vol24 = float(ev.get("volume24hr") or 0)
-            vol_factor = min(3.0, np.log10(vol24 + 1.0) / 2.0)
-            abs_move = max(abs(day_change), abs(tick_diff) * 3.0)
-            score = ml_anomaly_score(abs_move, abs(tick_diff), vol_factor)
+            has_odds = bool(odds_obj)
+            score = ml_anomaly_score(3.5 if has_odds else 0.8, abs(tick_diff), 1.8 if has_odds else 0.6)
 
             rows.append({
-                "Αγορά / Αγώνας": ev.get("title", ""),
-                "Επιλογή": outcomes[0],
-                "Πιθανότητα (%)": round(prob * 100, 1),
+                "Αγορά / Αγώνας": title,
+                "Επιλογή": details,
+                "Πιθανότητα (%)": round(prob_pct, 1),
                 "Fair Απόδοση": round(dec_odd, 2),
-                "Μεταβολή (%)": round(tick_diff if tick_diff != 0 else day_change, 2),
+                "Μεταβολή (%)": round(tick_diff, 2),
                 "ML Anomaly Score (%)": round(score, 1),
             })
-    except Exception as e:
-        st.error(f"Σφάλμα ανάκτησης Polymarket: {e}")
-else:
-    events = fetch_espn_data()
-    for ev in events:
-        comp = (ev.get("competitions") or [{}])[0]
-        odds_obj = (comp.get("odds") or [{}])[0]
-        dec_odd = 1.95
-        details = odds_obj.get("details") or ev.get("status", {}).get("type", {}).get("shortDetail", "Προσεχής")
-        ml = odds_obj.get("homeTeamOdds", {}).get("moneyLine")
-        if ml:
-            ml_val = float(ml)
-            dec_odd = (ml_val / 100.0) + 1.0 if ml_val > 0 else (100.0 / abs(ml_val)) + 1.0
 
-        prob_pct = (1.0 / dec_odd) * 100.0
-        ev_id = str(ev.get("id"))
-        prev_pct = st.session_state.prev_prices.get(ev_id, prob_pct)
-        tick_diff = prob_pct - prev_pct
-        st.session_state.prev_prices[ev_id] = prob_pct
+    if rows:
+        df = pd.DataFrame(rows).sort_values(by="ML Anomaly Score (%)", ascending=False).reset_index(drop=True)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Ζωντανές Αγορές", len(df))
+        m2.metric("Απότομες Κινήσεις (>60%)", int((df["ML Anomaly Score (%)"] >= 60).sum()))
+        m3.metric("Μέγιστη Μεταβολή", f"{df['Μεταβολή (%)'].abs().max():.2f}%")
+        m4.metric("Τελευταίο Live Tick", datetime.now().strftime("%H:%M:%S"))
 
-        has_odds = bool(odds_obj)
-        score = ml_anomaly_score(3.5 if has_odds else 0.8, abs(tick_diff), 1.8 if has_odds else 0.6)
+        st.caption("💡 Κάντε κλικ σε οποιαδήποτε γραμμή του πίνακα για να δείτε το γράφημα μεταβολής απόδοσης:")
+        selection_event = st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+        )
 
-        rows.append({
-            "Αγορά / Αγώνας": f"[{ev.get('_league')}] {ev.get('name', '')}",
-            "Επιλογή": details,
-            "Πιθανότητα (%)": round(prob_pct, 1),
-            "Fair Απόδοση": round(dec_odd, 2),
-            "Μεταβολή (%)": round(tick_diff, 2),
-            "ML Anomaly Score (%)": round(score, 1),
-        })
+        selected_rows = selection_event.selection.rows if selection_event and selection_event.selection else []
+        selected_title = df.iloc[selected_rows[0]]["Αγορά / Αγώνας"] if selected_rows else df.iloc[0]["Αγορά / Αγώνας"]
 
-if rows:
-    df = pd.DataFrame(rows).sort_values(by="ML Anomaly Score (%)", ascending=False)
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Ζωντανές Αγορές", len(df))
-    m2.metric("Απότομες Κινήσεις (>60%)", int((df["ML Anomaly Score (%)"] >= 60).sum()))
-    m3.metric("Μέγιστη Μεταβολή", f"{df['Μεταβολή (%)'].abs().max():.2f}%")
+        st.subheader(f"📈 Ιστορικό & Μεταβολή Απόδοσης: {selected_title}")
+        hist_data = st.session_state.price_history.get(selected_title, [])
+        if len(hist_data) >= 1:
+            hist_df = pd.DataFrame(hist_data).set_index("Ώρα")
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Πορεία Fair Απόδοσης**")
+                st.line_chart(hist_df[["Απόδοση"]], height=230)
+            with c2:
+                st.markdown("**Πορεία Πιθανότητας (%)**")
+                st.line_chart(hist_df[["Πιθανότητα (%)"]], height=230)
+    else:
+        st.info("Δεν βρέθηκαν ενεργές αγορές αυτή τη στιγμή.")
 
-    st.dataframe(df, use_container_width=True, hide_index=True)
-else:
-    st.info("Δεν βρέθηκαν ενεργές αγορές αυτή τη στιγμή.")
-
+live_scanner_dashboard()
 st.caption("⚠️ Αποποίηση Ευθύνης (18+): Αποκλειστικά για στατιστική ανάλυση δεδομένων αγοράς και εκπαιδευτική χρήση.")
