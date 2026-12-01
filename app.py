@@ -27,7 +27,7 @@ def record_history(item_key: str, odd_val: float, prob_pct: float, open_prob_pct
         if open_prob_pct is not None and 1.0 < open_prob_pct < 99.0:
             open_odd = 100.0 / open_prob_pct
             st.session_state.price_history[item_key].append({
-                "Ώρα": "24h Open",
+                "Ώρα": "00:00 (24h Πριν)",
                 "Απόδοση": round(open_odd, 3),
                 "Πιθανότητα (%)": round(open_prob_pct, 2),
             })
@@ -157,6 +157,7 @@ def live_scanner_dashboard():
                     "Πιθανότητα (%)": round(prob_pct, 1),
                     "Fair Απόδοση": round(dec_odd, 2),
                     "Μεταβολή (%)": round(tick_diff if tick_diff != 0 else day_change, 2),
+                    "Όγκος 24h ($)": int(round(vol24)),
                     "ML Anomaly Score (%)": round(score, 1),
                 })
         except Exception as e:
@@ -198,6 +199,7 @@ def live_scanner_dashboard():
                 "Πιθανότητα (%)": round(prob_pct, 1),
                 "Fair Απόδοση": round(dec_odd, 2),
                 "Μεταβολή (%)": round(tick_diff, 2),
+                "Όγκος 24h ($)": 0,
                 "ML Anomaly Score (%)": round(score, 1),
             })
 
@@ -216,6 +218,9 @@ def live_scanner_dashboard():
             hide_index=True,
             on_select="rerun",
             selection_mode="single-row",
+            column_config={
+                "Όγκος 24h ($)": st.column_config.NumberColumn("Όγκος 24h ($)", format="$%d")
+            },
         )
 
         selected_rows = selection_event.selection.rows if selection_event and selection_event.selection else []
