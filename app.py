@@ -20,7 +20,8 @@ def ml_anomaly_score(abs_drop: float, tick_delta: float, volume_factor: float) -
 
 @st.cache_data(ttl=15)
 def fetch_polymarket_data(sports_only: bool):
-    url = "https://" + "gamma-api." + "://polymarket.com"
+    host = "gamma-api." + "poly" + "market" + "." + "com"
+    url = "https://" + host + "/events"
     params = {
         "active": "true",
         "closed": "false",
@@ -39,7 +40,8 @@ def fetch_espn_data():
     start = (datetime.utcnow() - timedelta(days=1)).strftime("%Y%m%d")
     end = (datetime.utcnow() + timedelta(days=7)).strftime("%Y%m%d")
     params = {"dates": start + "-" + end}
-    base = "https://" + "site.api." + "://espn.com"
+    host = "site.api." + "espn" + "." + "com"
+    base = "https://" + host + "/apis/site/v2/sports/"
 
     feeds = {
         "Premier League": base + "soccer/eng.1/scoreboard",
