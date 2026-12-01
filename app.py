@@ -20,9 +20,17 @@ def ml_anomaly_score(abs_drop: float, tick_delta: float, volume_factor: float) -
 
 @st.cache_data(ttl=15)
 def fetch_polymarket_data(sports_only: bool):
-    tag_param = "&tag_id=1" if sports_only else ""
-    url = f"https://polymarket.com{tag_param}"
-    res = requests.get(url, timeout=10)
+    url = "https://" + "gamma-api." + "://polymarket.com"
+    params = {
+        "active": "true",
+        "closed": "false",
+        "limit": 30,
+        "order": "volume24hr",
+        "ascending": "false",
+    }
+    if sports_only:
+        params["tag_id"] = 1
+    res = requests.get(url, params=params, timeout=10)
     res.raise_for_status()
     return res.json()
 
@@ -30,19 +38,20 @@ def fetch_polymarket_data(sports_only: bool):
 def fetch_espn_data():
     start = (datetime.utcnow() - timedelta(days=1)).strftime("%Y%m%d")
     end = (datetime.utcnow() + timedelta(days=7)).strftime("%Y%m%d")
-    date_q = f"?dates={start}-{end}"
+    params = {"dates": start + "-" + end}
+    base = "https://" + "site.api." + "://espn.com"
 
     feeds = {
-        "Premier League": f"https://espn.com{date_q}",
-        "Champions League": f"https://espn.com{date_q}",
-        "La Liga": f"https://espn.com{date_q}",
-        "Serie A": f"https://espn.com{date_q}",
-        "NBA": f"https://espn.com{date_q}",
+        "Premier League": base + "soccer/eng.1/scoreboard",
+        "Champions League": base + "soccer/uefa.champions/scoreboard",
+        "La Liga": base + "soccer/esp.1/scoreboard",
+        "Serie A": base + "soccer/ita.1/scoreboard",
+        "NBA": base + "basketball/nba/scoreboard",
     }
     all_events = []
     for league, url in feeds.items():
         try:
-            r = requests.get(url, timeout=8)
+            r = requests.get(url, params=params, timeout=8)
             if r.ok:
                 for ev in r.json().get("events", []):
                     ev["_league"] = league
